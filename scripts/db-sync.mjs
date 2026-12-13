@@ -29,8 +29,7 @@ const LOCAL_DB_FILE = path.join(DATA_DIR, 'tracker-db.json');
 const LOG_FILE = path.join(DATA_DIR, 'sync.log');
 const LAUNCH_AGENT_ID = 'com.cdimporter.dbsync';
 
-// UserId padrão do Clerk
-const DEFAULT_USER_ID = 'user_3KtfOrzGAERR0WSQDlHlX5DdLXe';
+// UserId é lido exclusivamente de TRACKER_USER_ID no .env.local (ou ambiente)
 
 async function logToFile(message) {
   try {
@@ -144,9 +143,9 @@ async function executeSmartSync({ kvUrl, kvToken, userKey, userFile, userId, sil
       shipments: parsed.shipments || [],
       cdItems: parsed.cdItems || [],
     };
-    const serialized = JSON.stringify(payload, null, 2);
+    const minifiedCloud = JSON.stringify(payload);
     await kvSet(kvUrl, kvToken, 'cd_tracker:first_owner', userId);
-    await kvSet(kvUrl, kvToken, userKey, serialized);
+    await kvSet(kvUrl, kvToken, userKey, minifiedCloud);
     const msg = `📤 PUSH inicial efetuado: ${payload.shipments.length} pacotes enviados para a nuvem.`;
     if (!silent) console.log(`✅ ${msg}`);
     await logToFile(msg);
@@ -294,10 +293,15 @@ async function main() {
   const env = await loadEnv();
   const kvUrl = env.KV_REST_API_URL || env.UPSTASH_REDIS_REST_URL;
   const kvToken = env.KV_REST_API_TOKEN || env.UPSTASH_REDIS_REST_TOKEN;
-  const userId = env.TRACKER_USER_ID || DEFAULT_USER_ID;
+  const userId = (env.TRACKER_USER_ID || '').trim();
 
   if (!kvUrl || !kvToken) {
     console.error('❌ KV_REST_API_URL ou KV_REST_API_TOKEN não encontrados no .env.local');
+    process.exit(1);
+  }
+
+  if (!userId) {
+    console.error('❌ TRACKER_USER_ID não encontrado no .env.local (consulte .env.example).');
     process.exit(1);
   }
 
@@ -341,8 +345,9 @@ async function main() {
     };
     const serialized = JSON.stringify(payload, null, 2);
 
+    const minifiedCloud = JSON.stringify(payload);
     await kvSet(kvUrl, kvToken, 'cd_tracker:first_owner', userId);
-    await kvSet(kvUrl, kvToken, userKey, serialized);
+    await kvSet(kvUrl, kvToken, userKey, minifiedCloud);
 
     await fs.mkdir(USERS_DIR, { recursive: true });
     await fs.writeFile(userFile, serialized, 'utf-8');

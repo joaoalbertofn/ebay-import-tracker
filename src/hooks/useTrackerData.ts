@@ -9,6 +9,24 @@ export const STORAGE_KEY_UPDATED_AT = 'cd_import_tracker_updated_at_v1';
 export const STORAGE_KEY_CONSOLIDATED_MIGRATION = 'cd_import_tracker_migrated_consolidated_v1';
 export const STORAGE_KEY_LEGACY_OWNER = 'cd_import_tracker_legacy_owner_v1';
 
+function safeGetStorage(key: string): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    if (typeof window === 'undefined') return;
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignora QuotaExceededError / modo privado restrito
+  }
+}
+
 export function normalizeConsolidatedState(
   shipmentsList: Shipment[],
   cdItemsList: CDItem[],
@@ -95,6 +113,8 @@ export function useTrackerData({
   const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncAbortRef = useRef<AbortController | null>(null);
   const lastSyncedPayloadRef = useRef<string>('');
+  const hasPendingSyncRef = useRef(false);
+  const latestPayloadRef = useRef<string | null>(null);
 
   const isOnlyDefaultSeed = (list: Shipment[]) => {
     if (list.length === 0) return true;
@@ -112,6 +132,8 @@ export function useTrackerData({
       cdItems: cdsToSave,
     });
     if (serializedBody === lastSyncedPayloadRef.current) {
+      hasPendingSyncRef.current = false;
+      latestPayloadRef.current = null;
       setCloudSyncStatus('synced');
       return;
     }
@@ -122,6 +144,8 @@ export function useTrackerData({
     const controller = new AbortController();
     syncAbortRef.current = controller;
 
+    hasPendingSyncRef.current = true;
+    latestPayloadRef.current = serializedBody;
     setCloudSyncStatus('saving');
     try {
       const r = await fetch('/api/tracker', {
@@ -133,15 +157,19 @@ export function useTrackerData({
       if (r.ok) {
         const data = await r.json();
         lastSyncedPayloadRef.current = serializedBody;
+        hasPendingSyncRef.current = false;
+        latestPayloadRef.current = null;
         if (data?.updatedAt) {
-          localStorage.setItem(userUpdatedAtKey, data.updatedAt);
+          safeSetStorage(userUpdatedAtKey, data.updatedAt);
         }
         setCloudSyncStatus('synced');
       } else {
+        hasPendingSyncRef.current = false;
         setCloudSyncStatus('error');
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
+      hasPendingSyncRef.current = false;
       setCloudSyncStatus('error');
     }
   };
@@ -241,7 +269,7 @@ export function useTrackerData({
             if (postRes.ok) {
               const postData = await postRes.json();
               if (postData?.updatedAt) {
-                localStorage.setItem(userUpdatedAtKey, postData.updatedAt);
+                safeSetStorage(userUpdatedAtKey, postData.updatedAt);
               }
               setCloudSyncStatus('synced');
             }
@@ -284,11 +312,11 @@ export function useTrackerData({
                   ? prev
                   : chosenShipments[0]?.id || ''
               );
-              localStorage.setItem(
+              safeSetStorage(
                 userShipmentsKey,
                 JSON.stringify(chosenShipments)
               );
-              localStorage.setItem(userCdsKey, JSON.stringify(chosenCDs));
+              safeSetStorage(userCdsKey, JSON.stringify(chosenCDs));
               if (preferLocal && localShipments && localCDs) {
                 await performServerSync(
                   localShipments,
@@ -296,9 +324,9 @@ export function useTrackerData({
                   userUpdatedAtKey
                 );
               } else if (serverData.updatedAt) {
-                localStorage.setItem(userUpdatedAtKey, serverData.updatedAt);
+                safeSetStorage(userUpdatedAtKey, serverData.updatedAt);
               }
-              localStorage.setItem(userMigrationKey, '1');
+              safeSetStorage(userMigrationKey, '1');
               setCloudSyncStatus('synced');
             }
           } else if (!localShipments || !localCDs) {
@@ -308,12 +336,17 @@ export function useTrackerData({
               setSelectedShipmentId('');
             }
           }
+        } else if (!cancelled) {
+          setCloudSyncStatus('error');
         }
       } catch {
-        if (!localShipments && !cancelled) {
-          setShipments([]);
-          setCdItems([]);
-          setSelectedShipmentId('');
+        if (!cancelled) {
+          setCloudSyncStatus('error');
+          if (!localShipments) {
+            setShipments([]);
+            setCdItems([]);
+            setSelectedShipmentId('');
+          }
         }
       } finally {
         if (!cancelled) {
@@ -334,7 +367,9 @@ export function useTrackerData({
 
     let isChecking = false;
     const checkForRemoteUpdates = async () => {
-      if (isChecking) return;
+      if (isChecking || hasPendingSyncRef.current || saveDebounceRef.current) {
+        return;
+      }
       isChecking = true;
       try {
         const res = await fetch('/api/tracker', { cache: 'no-store' });
@@ -350,7 +385,7 @@ export function useTrackerData({
         }
 
         const userUpdatedAtKey = `${STORAGE_KEY_UPDATED_AT}_${currentUserId}`;
-        const localUpdatedAt = localStorage.getItem(userUpdatedAtKey);
+        const localUpdatedAt = safeGetStorage(userUpdatedAtKey);
         const serverTimestamp = serverData.updatedAt
           ? new Date(serverData.updatedAt).getTime()
           : 0;
@@ -360,9 +395,7 @@ export function useTrackerData({
 
         if (serverTimestamp > localTimestamp) {
           const userMigrationKey = `${STORAGE_KEY_CONSOLIDATED_MIGRATION}_${currentUserId}`;
-          const alreadyMigrated =
-            typeof window !== 'undefined' &&
-            localStorage.getItem(userMigrationKey) === '1';
+          const alreadyMigrated = safeGetStorage(userMigrationKey) === '1';
 
           const normalizedServer = normalizeConsolidatedState(
             serverData.shipments,
@@ -376,16 +409,16 @@ export function useTrackerData({
 
           const userShipmentsKey = `${STORAGE_KEY_SHIPMENTS}_${currentUserId}`;
           const userCdsKey = `${STORAGE_KEY_CDS}_${currentUserId}`;
-          localStorage.setItem(
+          safeSetStorage(
             userShipmentsKey,
             JSON.stringify(normalizedServer.shipments)
           );
-          localStorage.setItem(
+          safeSetStorage(
             userCdsKey,
             JSON.stringify(normalizedServer.cdItems)
           );
           if (serverData.updatedAt) {
-            localStorage.setItem(userUpdatedAtKey, serverData.updatedAt);
+            safeSetStorage(userUpdatedAtKey, serverData.updatedAt);
           }
           setCloudSyncStatus('synced');
         }
@@ -433,6 +466,47 @@ export function useTrackerData({
     });
   }, [cdItems, isHydrated]);
 
+  // Protege contra fechamento da aba com salvamento pendente (keepalive flush + beforeunload)
+  useEffect(() => {
+    if (!isHydrated || !isSignedIn || !currentUserId) return;
+
+    const flushPendingSyncKeepalive = () => {
+      const payload = latestPayloadRef.current;
+      if (!payload || payload === lastSyncedPayloadRef.current) return;
+      try {
+        fetch('/api/tracker', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        });
+      } catch {
+        // ignora erro no encerramento da página
+      }
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasPendingSyncRef.current || saveDebounceRef.current) {
+        flushPendingSyncKeepalive();
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+
+    const handlePageHide = () => {
+      if (hasPendingSyncRef.current || saveDebounceRef.current) {
+        flushPendingSyncKeepalive();
+      }
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [isHydrated, isSignedIn, currentUserId]);
+
   // Salva imediatamente no LocalStorage e com debounce de 700ms no Servidor
   useEffect(() => {
     if (!isHydrated || !isSignedIn || !currentUserId) return;
@@ -440,8 +514,8 @@ export function useTrackerData({
     const userCdsKey = `${STORAGE_KEY_CDS}_${currentUserId}`;
     const userUpdatedAtKey = `${STORAGE_KEY_UPDATED_AT}_${currentUserId}`;
 
-    localStorage.setItem(userShipmentsKey, JSON.stringify(shipments));
-    localStorage.setItem(userCdsKey, JSON.stringify(cdItems));
+    safeSetStorage(userShipmentsKey, JSON.stringify(shipments));
+    safeSetStorage(userCdsKey, JSON.stringify(cdItems));
 
     if (isSyncingFromServerRef.current) {
       isSyncingFromServerRef.current = false;
@@ -449,11 +523,15 @@ export function useTrackerData({
         shipments,
         cdItems,
       });
+      hasPendingSyncRef.current = false;
+      latestPayloadRef.current = null;
       return;
     }
 
     const nowIso = new Date().toISOString();
-    localStorage.setItem(userUpdatedAtKey, nowIso);
+    safeSetStorage(userUpdatedAtKey, nowIso);
+    hasPendingSyncRef.current = true;
+    latestPayloadRef.current = JSON.stringify({ shipments, cdItems });
     setCloudSyncStatus('saving');
 
     if (saveDebounceRef.current) {
@@ -461,12 +539,14 @@ export function useTrackerData({
     }
 
     saveDebounceRef.current = setTimeout(() => {
+      saveDebounceRef.current = null;
       performServerSync(shipments, cdItems, userUpdatedAtKey);
     }, 700);
 
     return () => {
       if (saveDebounceRef.current) {
         clearTimeout(saveDebounceRef.current);
+        saveDebounceRef.current = null;
       }
     };
   }, [shipments, cdItems, isHydrated, isSignedIn, currentUserId]);

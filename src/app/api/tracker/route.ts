@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { auth } from '@clerk/nextjs/server';
 import {
+  TrackerStorageError,
   loadUserTrackerData,
   saveUserTrackerData,
 } from '@/lib/trackerStorage';
@@ -12,8 +13,19 @@ export async function GET() {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const record = await loadUserTrackerData(userId);
-  return NextResponse.json(record);
+  try {
+    const record = await loadUserTrackerData(userId);
+    return NextResponse.json(record);
+  } catch (err) {
+    console.error('[GET /api/tracker] Storage error:', err);
+    if (err instanceof TrackerStorageError) {
+      return NextResponse.json({ error: err.message }, { status: 503 });
+    }
+    return NextResponse.json(
+      { error: 'Erro interno ao carregar os dados.' },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(request: Request) {
@@ -40,8 +52,12 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, updatedAt });
   } catch (err) {
+    console.error('[POST /api/tracker] Storage error:', err);
+    if (err instanceof TrackerStorageError) {
+      return NextResponse.json({ error: err.message }, { status: 503 });
+    }
     return NextResponse.json(
-      { error: String(err) },
+      { error: 'Erro interno ao salvar os dados.' },
       { status: 500 }
     );
   }

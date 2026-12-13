@@ -15,6 +15,13 @@ const KV_URL =
 const KV_TOKEN =
   process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 
+export class TrackerStorageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TrackerStorageError';
+  }
+}
+
 export interface TrackerDbRecord {
   exists: boolean;
   userId: string;
@@ -28,19 +35,24 @@ function getUserDbFile(userId: string): string {
   return path.join(USERS_DIR, `${safeUserId}.json`);
 }
 
-async function kvGet(key: string): Promise<string | null> {
-  if (!KV_URL || !KV_TOKEN) return null;
+async function kvGet(
+  key: string
+): Promise<{ ok: true; value: string | null } | { ok: false }> {
+  if (!KV_URL || !KV_TOKEN) return { ok: true, value: null };
   try {
     const res = await fetch(`${KV_URL}/get/${encodeURIComponent(key)}`, {
       headers: { Authorization: `Bearer ${KV_TOKEN}` },
       cache: 'no-store',
       signal: AbortSignal.timeout(6000),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return { ok: false };
     const data = await res.json();
-    return typeof data?.result === 'string' ? data.result : null;
+    return {
+      ok: true,
+      value: typeof data?.result === 'string' ? data.result : null,
+    };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 
@@ -68,10 +80,12 @@ async function migrateLegacyDbIfFirstUser(
 
     if (KV_URL && KV_TOKEN) {
       const existingOwner = await kvGet('cd_tracker:first_owner');
-      if (!existingOwner) {
-        await kvSet('cd_tracker:first_owner', userId);
-        await kvSet(`cd_tracker:user:${userId}`, legacyRaw);
-        return legacyRaw;
+      if (existingOwner.ok && !existingOwner.value) {
+        const ownerSaved = await kvSet('cd_tracker:first_owner', userId);
+        const dataSaved = await kvSet(`cd_tracker:user:${userId}`, legacyRaw);
+        if (ownerSaved && dataSaved) {
+          return legacyRaw;
+        }
       }
       return null;
     }
@@ -94,45 +108,58 @@ export async function loadUserTrackerData(
   userId: string
 ): Promise<TrackerDbRecord> {
   const userDbFile = getUserDbFile(userId);
+  const isUsingKv = Boolean(KV_URL && KV_TOKEN);
+  let raw: string | null = null;
+  let kvFailed = false;
+
+  if (isUsingKv) {
+    const kvRes = await kvGet(`cd_tracker:user:${userId}`);
+    if (kvRes.ok) {
+      raw = kvRes.value;
+    } else {
+      kvFailed = true;
+    }
+  }
+
+  // Fallback para o arquivo JSON local caso o Upstash esteja inacessível (ex: offline/sandbox)
+  if (!raw) {
+    try {
+      raw = await fs.readFile(userDbFile, 'utf-8');
+    } catch {
+      raw = null;
+    }
+  }
+
+  // Se o KV falhou e não há fallback local, propaga erro para evitar que o cliente interprete como "banco vazio"
+  if (!raw && kvFailed) {
+    throw new TrackerStorageError(
+      'Armazenamento na nuvem temporariamente indisponível.'
+    );
+  }
+
+  if (!raw) {
+    raw = await migrateLegacyDbIfFirstUser(userId, userDbFile);
+  }
+
+  if (!raw) {
+    return { exists: false, userId };
+  }
 
   try {
-    let raw: string | null = null;
-    const isUsingKv = Boolean(KV_URL && KV_TOKEN);
-
-    if (isUsingKv) {
-      raw = await kvGet(`cd_tracker:user:${userId}`);
-    }
-
-    // Fallback para o arquivo JSON local caso o Upstash esteja inacessível (ex: offline/sandbox)
-    if (!raw) {
-      try {
-        raw = await fs.readFile(userDbFile, 'utf-8');
-      } catch {
-        raw = null;
-      }
-    }
-
-    if (!raw) {
-      raw = await migrateLegacyDbIfFirstUser(userId, userDbFile);
-    }
-
-    if (!raw) {
-      return { exists: false, userId };
-    }
-
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed.shipments) && Array.isArray(parsed.cdItems)) {
       // Espelha localmente em dev apenas se o arquivo local estiver desatualizado
-      if (!process.env.VERCEL && isUsingKv) {
+      if (!process.env.VERCEL && isUsingKv && !kvFailed) {
         try {
+          const prettyLocal = JSON.stringify(parsed, null, 2);
           const existingLocal = await fs
             .readFile(userDbFile, 'utf-8')
             .catch(() => null);
-          if (existingLocal !== raw) {
+          if (existingLocal !== prettyLocal) {
             await fs.mkdir(USERS_DIR, { recursive: true });
             await Promise.all([
-              fs.writeFile(userDbFile, raw, 'utf-8'),
-              fs.writeFile(LEGACY_DB_FILE, raw, 'utf-8'),
+              fs.writeFile(userDbFile, prettyLocal, 'utf-8'),
+              fs.writeFile(LEGACY_DB_FILE, prettyLocal, 'utf-8'),
             ]);
           }
         } catch {
@@ -151,7 +178,7 @@ export async function loadUserTrackerData(
 
     return { exists: false, userId };
   } catch {
-    return { exists: false, userId };
+    throw new TrackerStorageError('Erro ao interpretar os dados armazenados.');
   }
 }
 
@@ -167,21 +194,27 @@ export async function saveUserTrackerData(
     shipments,
     cdItems,
   };
-  const serialized = JSON.stringify(payload, null, 2);
+  const minified = JSON.stringify(payload);
   const isUsingKv = Boolean(KV_URL && KV_TOKEN);
 
   if (isUsingKv) {
-    await kvSet(`cd_tracker:user:${userId}`, serialized);
+    const saved = await kvSet(`cd_tracker:user:${userId}`, minified);
+    if (!saved) {
+      throw new TrackerStorageError(
+        'Falha ao persistir os dados no armazenamento na nuvem.'
+      );
+    }
   }
 
   if (!process.env.VERCEL || !isUsingKv) {
+    const pretty = JSON.stringify(payload, null, 2);
     await fs.mkdir(USERS_DIR, { recursive: true });
     const userDbFile = getUserDbFile(userId);
     const writes: Promise<void>[] = [
-      fs.writeFile(userDbFile, serialized, 'utf-8'),
+      fs.writeFile(userDbFile, pretty, 'utf-8'),
     ];
     if (!process.env.VERCEL) {
-      writes.push(fs.writeFile(LEGACY_DB_FILE, serialized, 'utf-8'));
+      writes.push(fs.writeFile(LEGACY_DB_FILE, pretty, 'utf-8'));
     }
     await Promise.all(writes);
   }
