@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
 import { UserButton } from '@clerk/nextjs';
 import {
+  Calculator,
   Cloud,
   CloudOff,
   Database,
@@ -184,6 +186,14 @@ export function TrackerHeader({
               />
               <span>Radar</span>
             </button>
+
+            <Link
+              href="/simulador"
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:text-white hover:bg-emerald-600/20 transition whitespace-nowrap"
+            >
+              <Calculator className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Simulador</span>
+            </Link>
           </nav>
         </div>
 
