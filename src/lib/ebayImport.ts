@@ -38,6 +38,105 @@ export function stripMarkdownLinksKeepText(input: string): string {
 }
 
 /**
+ * Remove marcadores de lista e formatação Markdown (negrito, itálico, código, cabeçalhos)
+ * mantendo apenas o texto limpo.
+ */
+export function stripMarkdownFormatting(input: string): string {
+  if (!input) return '';
+  let text = stripMarkdownLinksKeepText(input).trim();
+
+  // Remove marcadores de lista / citação / título no início da linha
+  text = text.replace(/^(?:>+\s*|#{1,6}\s+|[*+•]\s+|[-–—]\s+)/, '');
+
+  // Desembrulha negrito/itálico/código (inclusive aninhados como **Banda – *Álbum* (2006)**)
+  let prev = '';
+  while (prev !== text) {
+    prev = text;
+    text = text
+      .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/(?<!\w)___([^_]+)___(?!\w)/g, '$1')
+      .replace(/(?<!\w)__([^_]+)__(?!\w)/g, '$1')
+      .replace(/(?<!\w)_([^_]+)_(?!\w)/g, '$1')
+      .replace(/`([^`]+)`/g, '$1');
+  }
+
+  // Remove asteriscos soltos residuais (ex: quando o fechamento de ** ficou na descrição)
+  text = text.replace(/\*{1,3}/g, '');
+
+  return text.replace(/\s{2,}/g, ' ').trim();
+}
+
+/**
+ * Separa o cabeçalho "Artista – Álbum (Ano)" de descrições longas em listas copiadas
+ * (ex: "* **Killswitch Engage – *As Daylight Dies* (2006):** Edição limitada...").
+ */
+export function splitStructuredTitleAndDescription(rawLine: string): {
+  titlePart: string;
+  descriptionPart: string;
+} {
+  if (!rawLine) return { titlePart: '', descriptionPart: '' };
+  const trimmed = rawLine.trim();
+
+  // Caso 1: Cabeçalho em negrito Markdown com dois-pontos antes ou depois do fechamento:
+  // "* **Artista – *Álbum* (2006):** Descrição..." ou "**Artista – Álbum**: Descrição..."
+  const boldColonInside = trimmed.match(
+    /^(?:(?:[*+•\-–—]|\d{1,2}[.)])\s+)?\*\*(.+?):\*\*\s*(.*)$/
+  );
+  if (boldColonInside) {
+    return {
+      titlePart: boldColonInside[1].trim(),
+      descriptionPart: boldColonInside[2].trim(),
+    };
+  }
+
+  const boldColonOutside = trimmed.match(
+    /^(?:(?:[*+•\-–—]|\d{1,2}[.)])\s+)?\*\*(.+?)\*\*\s*:\s*(.+)$/
+  );
+  if (boldColonOutside) {
+    return {
+      titlePart: boldColonOutside[1].trim(),
+      descriptionPart: boldColonOutside[2].trim(),
+    };
+  }
+
+  const plain = stripMarkdownFormatting(trimmed);
+
+  // Caso 2: Ano entre parênteses seguido de dois-pontos ou travessão descritivo:
+  // "Killswitch Engage – As Daylight Dies (2006): Edição limitada..."
+  const yearColonMatch = plain.match(
+    /^(.+?\(\s*(?:19[6-9]\d|20[0-2]\d)\s*\))\s*[:–—-]\s*(.+)$/
+  );
+  if (yearColonMatch) {
+    return {
+      titlePart: yearColonMatch[1].trim(),
+      descriptionPart: yearColonMatch[2].trim(),
+    };
+  }
+
+  // Caso 3: Linha "Artista – Álbum: Descrição de edição..." (sem ano entre parênteses)
+  const colonSplit = plain.match(/^(.+?\s+[-–—]\s+.+?)\s*:\s*(.+)$/);
+  if (colonSplit) {
+    const afterColon = colonSplit[2].trim();
+    const looksLikeDescription =
+      /^(?:edi[çc][ãa]o|vers[ãa]o|special\s+edition|limited\s+edition|deluxe|standard|remaster|embalagem|digipak|digipack|jewel\s*case|slipcase|cardboard|vinil|vinyl|lp\b|cd\b|importad[oa]|lacrad[oa]|usad[oa]|nov[oa]|original|com\s+|contendo|inclui|possui|acompanha|selo\b|caixa\b|capa\b|faixas?\s+b[ôo]nus)/i.test(
+        afterColon
+      ) ||
+      (afterColon.length >= 45 && /[,(.]/.test(afterColon));
+
+    if (looksLikeDescription) {
+      return {
+        titlePart: colonSplit[1].trim(),
+        descriptionPart: afterColon,
+      };
+    }
+  }
+
+  return { titlePart: trimmed, descriptionPart: '' };
+}
+
+/**
  * Remove seções de ruído de páginas de anúncio do eBay copiadas com Ctrl+A / Cmd+A
  * (Similar Items, Inspired by your recent views, About this seller, Seller feedback, Top Sellers, rodapé)
  * preservando o cabeçalho do produto, preço, frete, Item specifics e Item description from the seller.
@@ -252,8 +351,12 @@ export function detectDiscCountFromTitle(rawTitle: string): number {
     return 1;
   }
 
-  // Ex: "(with bonus dvd)" ou "cd + dvd" ou "cd/dvd"
-  if (/\b(?:with\s+bonus\s+dvd|cd\s*\+\s*dvd|cd\s*&\s*dvd)\b/i.test(t)) {
+  // Ex: "(with bonus dvd)" ou "cd + dvd" ou "cd/dvd" ou "e DVD de bastidores"
+  if (
+    /\b(?:with\s+bonus\s+dvd|cd\s*\+\s*dvd|cd\s*&\s*dvd|(?:com|e)\s+(?:bonus\s+|b[ôo]nus\s+)?dvd\b|dvd\s+(?:de\s+bastidores|b[ôo]nus|bonus))\b/i.test(
+      t
+    )
+  ) {
     return 2;
   }
 
@@ -304,11 +407,11 @@ const KNOWN_UPPERCASE_BANDS = new Set([
 
 export function stripEbayArtifacts(str: string): string {
   if (!str) return '';
-  return str
+  return stripMarkdownFormatting(str)
     .replace(/\b(?:ebay|www\.ebay\.[a-z.]+)\b/gi, ' ')
     .replace(/^ebay\s*/i, '')
     .replace(/\s*\|\s*ebay.*$/i, '')
-    .replace(/^[\s\-–—:|•,/.]+|[\s\-–—:|•,/.]+$/g, '')
+    .replace(/^[\s\-–—:|•*,/.]+|[\s\-–—:|•*,/.]+$/g, '')
     .trim();
 }
 
@@ -373,8 +476,12 @@ export function parseEbayListingTitle(
   isBundleTitle?: boolean;
   bundleCount?: number;
 } {
+  // Separa eventual descrição longa em listas Markdown/estruturadas (ex: "* **Banda – *Álbum* (2006):** Edição...")
+  const { titlePart } = splitStructuredTitleAndDescription(rawTitle);
+  const plainTitleInput = stripMarkdownFormatting(titlePart || rawTitle);
+
   // Remove eventual preço colado no final da linha (ex: "... Limited Edition $13.00")
-  const titleWithoutTrailingPrice = rawTitle
+  const titleWithoutTrailingPrice = plainTitleInput
     .replace(
       /\s+(?:£|US\s*\$|\$|€|¥|R\$|\b(?:GBP|USD|EUR|JPY|BRL)\b)\s*\d+(?:[.,]\d{1,2})?\s*$/i,
       ''
@@ -400,7 +507,8 @@ export function parseEbayListingTitle(
     };
   }
 
-  const discCount = detectDiscCountFromTitle(titleWithoutTrailingPrice);
+  // Detecta quantidade de discos no título completo (incluindo menção a DVD bônus na descrição)
+  const discCount = detectDiscCountFromTitle(rawTitle);
   // Prioriza ano isolado (que não faça parte de um intervalo como "1997-2003")
   const standaloneYears = [
     ...titleWithoutTrailingPrice.matchAll(
@@ -563,10 +671,15 @@ export function extractNumberedAlbumsFromDescription(
   const numberedItems: ParsedEbayCDItem[] = [];
 
   for (const line of lines) {
-    // Casa linhas como "1 . Love Metal.", "2. Dark Light.", "1) Album", "- Album"
-    const match = line.match(/^\s*(\d{1,2})\s*[.)\-:]\s*(.{2,100})$/);
+    // Casa linhas como "1 . Love Metal.", "2. Dark Light.", "1) Album", "1. **Banda – *Álbum* (2006):** Descrição..."
+    const match = line.match(/^\s*(\d{1,2})\s*[.)\-:]\s*(.{2,400})$/);
     if (match) {
       const rawAlbumLine = match[2].trim();
+      const { titlePart } = splitStructuredTitleAndDescription(rawAlbumLine);
+      const cleanTitlePart = stripMarkdownFormatting(titlePart);
+      if (cleanTitlePart.length > 120) {
+        continue;
+      }
 
       // Ignora hashes técnicos ou IDs hexadecimais (ex: a8c1ce17.1793160199.bb2e65d ou 0.5d84917...)
       if (
@@ -953,14 +1066,17 @@ export function parseEbayOrderCopiedText(rawText: string): EbayImportResult {
       line
     );
 
+    const { titlePart } = splitStructuredTitleAndDescription(line);
+    const candidateTitle = stripMarkdownFormatting(titlePart);
+
     const isLikelyTitle =
-      line.length >= 8 &&
-      line.length <= 160 &&
+      candidateTitle.length >= 8 &&
+      candidateTitle.length <= 160 &&
       !isBareUrl &&
       (/\bcd\b|\bdvd\b|\bvinyl\b|\blp\b|\b2lp\b|\b180g\b|\bgatefold\b|album|bundle|edition|disc|box\s*set/i.test(
-        line
+        candidateTitle
       ) ||
-        /\s+[-–—]\s+/.test(line));
+        /\s+[-–—]\s+/.test(candidateTitle));
 
     if (!isLikelyTitle) continue;
 

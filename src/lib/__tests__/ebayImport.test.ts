@@ -250,4 +250,76 @@ Best Sellers
       'https://www.ebay.com/itm/267826634198'
     );
   });
+
+  it('filtra corretamente listas em Markdown com marcadores, negrito/itálico e descrições longas (Killswitch Engage 4 CDs)', () => {
+    const markdownList = `
+* **Killswitch Engage – *As Daylight Dies* (2006):** Edição limitada *First Day Cover* numerada (nº 2878), com luva/slipcase alternativa em preto e branco.
+* **Killswitch Engage – *Killswitch Engage* (2009):** *Special Edition* europeia (selo FSK 12) em embalagem de papelão com *hype sticker* original, contendo 4 faixas bônus e DVD de bastidores.
+* **Killswitch Engage – *The End of Heartache* (2004):** Edição padrão em *jewel case* (caixinha de acrílico) com a capa original.
+* **Killswitch Engage – *Alive or Just Breathing* (2002):** Edição em embalagem de papelão/slipcase (padrão da *Top Shelf Edition*).
+    `;
+
+    const parsed = parseEbayOrderCopiedText(markdownList);
+    expect(parsed.items).toHaveLength(4);
+
+    expect(parsed.items[0]).toMatchObject({
+      artist: 'Killswitch Engage',
+      albumTitle: 'As Daylight Dies',
+      releaseYear: '2006',
+      mediaType: 'cd',
+      discCount: 1,
+    });
+
+    expect(parsed.items[1]).toMatchObject({
+      artist: 'Killswitch Engage',
+      albumTitle: 'Killswitch Engage',
+      releaseYear: '2009',
+      mediaType: 'cd',
+      discCount: 2,
+    });
+
+    expect(parsed.items[2]).toMatchObject({
+      artist: 'Killswitch Engage',
+      albumTitle: 'The End of Heartache',
+      releaseYear: '2004',
+      mediaType: 'cd',
+      discCount: 1,
+    });
+
+    expect(parsed.items[3]).toMatchObject({
+      artist: 'Killswitch Engage',
+      albumTitle: 'Alive or Just Breathing',
+      releaseYear: '2002',
+      mediaType: 'cd',
+      discCount: 1,
+    });
+  });
+
+  it('suporta listas numeradas em Markdown e preserva subtítulos legítimos com dois-pontos', () => {
+    const numberedMarkdown = `
+1. **Dream Theater – *Metropolis Pt. 2: Scenes from a Memory* (1999):** Edição padrão em jewel case.
+2. **Iron Maiden – *Powerslave* (1984)**: Remasterizado em digipak.
+    `;
+
+    const parsed = parseEbayOrderCopiedText(numberedMarkdown);
+    expect(parsed.items).toHaveLength(2);
+    expect(parsed.items[0]).toMatchObject({
+      artist: 'Dream Theater',
+      albumTitle: 'Metropolis Pt. 2: Scenes from a Memory',
+      releaseYear: '1999',
+    });
+    expect(parsed.items[1]).toMatchObject({
+      artist: 'Iron Maiden',
+      albumTitle: 'Powerslave',
+      releaseYear: '1984',
+    });
+
+    const plainSubtitle = parseEbayListingTitle(
+      'Dream Theater - Metropolis Pt. 2: Scenes from a Memory'
+    );
+    expect(plainSubtitle.artist).toBe('Dream Theater');
+    expect(plainSubtitle.albumTitle).toBe(
+      'Metropolis Pt. 2: Scenes from a Memory'
+    );
+  });
 });
